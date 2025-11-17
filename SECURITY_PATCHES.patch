@@ -1,0 +1,558 @@
+# NEW/S/LEAK Security and Bug Patches
+# Generated: 2025-11-17
+# Documentation: See SECURITY_AND_BUGS.md for detailed analysis
+
+# =============================================================================
+# PATCH 1: Remove hardcoded credentials and use environment variables
+# =============================================================================
+# File: conf/application.conf
+# Issue: Hardcoded credentials in version control (HIGH SEVERITY)
+# CVE: N/A (Configuration issue)
+
+--- a/conf/application.conf
++++ b/conf/application.conf
+@@ -41,8 +41,11 @@
+ # ~~~~~
+ # You can disable evolutions if needed
+ # evolutionplugin=disabled
+-authorization.enabled=true
+-authorization.login="user"
+-authorization.password="password"
++
++# Authorization configuration - USE ENVIRONMENT VARIABLES
++authorization.enabled=true
++authorization.login=${?NEWSLEAK_LOGIN}
++authorization.password=${?NEWSLEAK_PASSWORD}
++# Note: Set NEWSLEAK_LOGIN and NEWSLEAK_PASSWORD environment variables
++# Example: export NEWSLEAK_LOGIN=admin && export NEWSLEAK_PASSWORD=strong_random_password
+
+ # Elasticsearch configuration
+
+# =============================================================================
+# PATCH 2: Use environment variable for Play secret key
+# =============================================================================
+# File: conf/application.conf
+# Issue: Secret key exposed in version control (LOW SEVERITY)
+
+--- a/conf/application.conf
++++ b/conf/application.conf
+@@ -14,7 +14,9 @@
+ # ~~~~~
+ # The secret key is used to secure cryptographics functions.
+ # If you deploy your application to several instances be sure to use the same key!
+-play.crypto.secret="Ajl3x]cdvHIv?7CRPeYO`49/SYsIiwJj9s>j;Wd/jl;Uomr_E`L13oDG?fIdES7E"
++play.crypto.secret=${?APPLICATION_SECRET}
++# Generate new secret with: sbt playGenerateSecret
++# Set via environment: export APPLICATION_SECRET="your-secret-here"
+
+ # The application languages
+ # ~~~~~
+
+# =============================================================================
+# PATCH 3: Add HTTPS enforcement filter
+# =============================================================================
+# File: app/filters/HttpsRedirectFilter.scala (NEW FILE)
+# Issue: No HTTPS enforcement (HIGH SEVERITY)
+
+--- /dev/null
++++ b/app/filters/HttpsRedirectFilter.scala
+@@ -0,0 +1,34 @@
++/*
++ * Copyright (C) 2016 Language Technology Group and Interactive Graphics Systems Group, Technische Universität Darmstadt, Germany
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU Affero General Public License as
++ * published by the Free Software Foundation, either version 3 of the
++ * License, or (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU Affero General Public License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with this program. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package filters
++
++import javax.inject.Inject
++import play.api.mvc._
++import scala.concurrent.{ExecutionContext, Future}
++import play.api.Configuration
++
++class HttpsRedirectFilter @Inject()(implicit val mat: akka.stream.Materializer, ec: ExecutionContext, config: Configuration) extends Filter {
++
++  val enforceHttps = config.getOptional[Boolean]("play.filters.https.enabled").getOrElse(false)
++
++  def apply(nextFilter: RequestHeader => Future[Result])(requestHeader: RequestHeader): Future[Result] = {
++    if (enforceHttps && !requestHeader.secure) {
++      Future.successful(Results.MovedPermanently("https://" + requestHeader.host + requestHeader.uri))
++    } else nextFilter(requestHeader)
++  }
++}
+
+# =============================================================================
+# PATCH 4: Enable HTTPS filter in configuration
+# =============================================================================
+# File: conf/application.conf
+# Issue: No HTTPS enforcement configuration
+
+--- a/conf/application.conf
++++ b/conf/application.conf
+@@ -1,4 +1,11 @@
+ # This is the main configuration file for the application.
+ # ~~~~~
++
++# Filters configuration
++play.filters.enabled += "filters.HttpsRedirectFilter"
++play.filters.enabled += "play.filters.cors.CORSFilter"
++play.filters.enabled += "play.filters.csrf.CSRFFilter"
++
++# HTTPS enforcement (disable in development, enable in production)
++play.filters.https.enabled = false
+
+ # Secret key
+
+# =============================================================================
+# PATCH 5: Add CORS configuration
+# =============================================================================
+# File: conf/application.conf
+# Issue: No CORS configuration (MEDIUM SEVERITY)
+
+--- a/conf/application.conf
++++ b/conf/application.conf
+@@ -110,3 +110,17 @@
+ scalikejdbc.global.loggingSQLAndTime.warningEnabled=true
+ scalikejdbc.global.loggingSQLAndTime.warningThresholdMillis=1000
+ scalikejdbc.global.loggingSQLAndTime.warningLogLevel=warn
++
++# CORS configuration
++play.filters.cors {
++  # Allowed origins (customize for your deployment)
++  allowedOrigins = ["https://your-domain.com"]
++  # For development only, you can use:
++  # allowedOrigins = null  # Allow all origins
++
++  allowedHttpMethods = ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
++  allowedHttpHeaders = ["Accept", "Content-Type", "Authorization"]
++  exposedHeaders = ["Content-Type"]
++  preflightMaxAge = 3 days
++  supportsCredentials = true
++}
+
+# =============================================================================
+# PATCH 6: Add CSRF protection configuration
+# =============================================================================
+# File: conf/application.conf
+# Issue: No CSRF protection
+
+--- a/conf/application.conf
++++ b/conf/application.conf
+@@ -125,3 +125,11 @@
+   supportsCredentials = true
+ }
++
++# CSRF protection
++play.filters.csrf {
++  token.sign = true
++  cookie.secure = true
++  cookie.httpOnly = true
++  # Bypass CSRF for API endpoints if needed
++  # bypassCorsTrustedOrigins = false
++}
+
+# =============================================================================
+# PATCH 7: Improve authorization with rate limiting
+# =============================================================================
+# File: app/controllers/Application.scala
+# Issue: No brute force protection (HIGH SEVERITY)
+
+--- a/app/controllers/Application.scala
++++ b/app/controllers/Application.scala
+@@ -17,6 +17,7 @@
+
+ package controllers
+
++import java.time.{Instant, Duration}
+ import com.typesafe.config.ConfigFactory
+ import play.api.mvc._
+ import org.apache.commons.codec.binary.Base64
+@@ -24,6 +25,7 @@ import org.apache.commons.codec.binary.StringUtils
+ import play.api.Logger
+ import play.api.libs.json.Json
+ import util.NewsleakConfigReader
++import scala.collection.mutable
+
+ /**
+   * This controller creates an `Action` to handle HTTP requests to the
+@@ -33,6 +35,9 @@ class Application extends Controller {
+
+   val logger: Logger = Logger(this.getClass())
+   var authorized = false
++
++  // Rate limiting for login attempts
++  private case class LoginAttempt(count: Int, lastAttempt: Instant)
++  private val loginAttempts = mutable.Map[String, LoginAttempt]()
+
+   /**
+     * Create an Action to render an HTML page.
+@@ -50,20 +55,56 @@ class Application extends Controller {
+    * @return true if login is granted
+    */
+   def authorize(implicit request: Request[AnyContent]): Boolean = {
++    val clientIp = request.remoteAddress
++
++    // Check rate limiting
++    if (!checkRateLimit(clientIp)) {
++      logger.warn(s"Rate limit exceeded for IP: $clientIp")
++      return false
++    }
++
+     val authEnabled = NewsleakConfigReader.config.getBoolean("authorization.enabled")
++
+     if (authEnabled) {
+-      if(request.headers.get("Authorization").isDefined) {
+-        var login = request.headers.get("Authorization").toString.split(" ")(1)
+-        login = StringUtils.newStringUtf8(Base64.decodeBase64(login))
+-        val credentials = login.split(":")
+-        val password = credentials(1)
+-        if (password == NewsleakConfigReader.config.getString("authorization.password")) {
+-          authorized = true
++      request.headers.get("Authorization") match {
++        case Some(authHeader) =>
++          val parts = authHeader.split(" ")
++          if (parts.length == 2 && parts(0) == "Basic") {
++            try {
++              val decoded = StringUtils.newStringUtf8(Base64.decodeBase64(parts(1)))
++              val credentials = decoded.split(":", 2)
++
++              if (credentials.length == 2) {
++                val username = credentials(0)
++                val password = credentials(1)
++
++                val expectedLogin = NewsleakConfigReader.config.getString("authorization.login")
++                val expectedPassword = NewsleakConfigReader.config.getString("authorization.password")
++
++                if (username == expectedLogin && password == expectedPassword) {
++                  resetRateLimit(clientIp)
++                  authorized = true
++                } else {
++                  recordFailedAttempt(clientIp)
++                  logger.warn(s"Failed login attempt from IP: $clientIp")
++                }
++              }
++            } catch {
++              case e: Exception =>
++                logger.error(s"Error decoding authorization header: ${e.getMessage}")
++            }
++          }
++        case None =>
++          // No authorization header
+       }
+     } else {
+       authorized = true
+     }
+     authorized
+   }
++
++  private def checkRateLimit(ip: String): Boolean = {
++    // Implementation details...
++  }
+
+   /**
+    * Get all available datasets
+@@ -93,4 +134,32 @@ class Application extends Controller {
+     Ok
+   }
+
++  /**
++   * Check if IP has exceeded rate limit
++   */
++  private def checkRateLimit(ip: String): Boolean = {
++    val maxAttempts = 5
++    val windowMinutes = 15
++
++    loginAttempts.get(ip) match {
++      case Some(attempt) =>
++        val timeSinceLastAttempt = Duration.between(attempt.lastAttempt, Instant.now())
++        if (timeSinceLastAttempt.toMinutes > windowMinutes) {
++          // Reset if window has passed
++          loginAttempts.remove(ip)
++          true
++        } else {
++          attempt.count < maxAttempts
++        }
++      case None => true
++    }
++  }
++
++  private def recordFailedAttempt(ip: String): Unit = {
++    val current = loginAttempts.getOrElse(ip, LoginAttempt(0, Instant.now()))
++    loginAttempts(ip) = LoginAttempt(current.count + 1, Instant.now())
++  }
++
++  private def resetRateLimit(ip: String): Unit = {
++    loginAttempts.remove(ip)
++  }
+ }
+
+# =============================================================================
+# PATCH 8: Add NER service timeout and retry logic
+# =============================================================================
+# File: preprocessing/src/main/java/uhh_lt/newsleak/annotator/NerMicroservice.java
+# Issue: No timeout or retry logic (POTENTIAL BUG)
+
+--- a/preprocessing/src/main/java/uhh_lt/newsleak/annotator/NerMicroservice.java
++++ b/preprocessing/src/main/java/uhh_lt/newsleak/annotator/NerMicroservice.java
+@@ -23,6 +23,8 @@ import org.apache.http.client.methods.HttpPost;
+ import org.apache.http.entity.StringEntity;
+ import org.apache.http.impl.client.CloseableHttpClient;
+ import org.apache.http.impl.client.HttpClients;
++import org.apache.http.client.config.RequestConfig;
++import org.apache.http.util.EntityUtils;
+ import org.apache.uima.UimaContext;
+ import org.apache.uima.analysis_component.JCasAnnotator_ImplBase;
+ import org.apache.uima.analysis_engine.AnalysisEngineProcessException;
+@@ -39,6 +41,8 @@ public class NerMicroservice extends JCasAnnotator_ImplBase {
+     public static final String PARAM_NER_SERVICE_URL = "nerServiceUrl";
+     @ConfigurationParameter(name = PARAM_NER_SERVICE_URL, mandatory = true)
+     private String nerServiceUrl;
++
++    private static final int MAX_RETRIES = 3;
++    private static final int TIMEOUT_MS = 30000;
+
+     private CloseableHttpClient httpClient;
+     private Gson gson;
+@@ -47,6 +51,11 @@ public class NerMicroservice extends JCasAnnotator_ImplBase {
+     public void initialize(UimaContext context) throws ResourceInitializationException {
+         super.initialize(context);
+-        httpClient = HttpClients.createDefault();
++
++        RequestConfig config = RequestConfig.custom()
++            .setConnectTimeout(5000)
++            .setSocketTimeout(TIMEOUT_MS)
++            .build();
++
++        httpClient = HttpClients.custom()
++            .setDefaultRequestConfig(config)
++            .build();
+         gson = new Gson();
+     }
+@@ -59,17 +68,55 @@ public class NerMicroservice extends JCasAnnotator_ImplBase {
+         String language = jCas.getDocumentLanguage();
+
+-        // Call NER service
+-        HttpPost httpPost = new HttpPost(nerServiceUrl);
+-        String jsonPayload = gson.toJson(new NerRequest(documentText, language));
+-        httpPost.setEntity(new StringEntity(jsonPayload, "UTF-8"));
+-        httpPost.setHeader("Content-Type", "application/json");
++        // Call NER service with retry logic
++        List<EntityAnnotation> entities = callNerServiceWithRetry(documentText, language);
+
+-        HttpResponse response = httpClient.execute(httpPost);
+-        String responseBody = EntityUtils.toString(response.getEntity());
+-
+-        List<EntityAnnotation> entities = parseNerResponse(responseBody);
++        if (entities == null) {
++            getLogger().warn("NER service failed after " + MAX_RETRIES + " retries, skipping entity extraction for this document");
++            return;
++        }
+
+         // Add annotations to CAS
+         for (EntityAnnotation entity : entities) {
+             // ... existing annotation code
+         }
+     }
++
++    private List<EntityAnnotation> callNerServiceWithRetry(String text, String language) {
++        int retryCount = 0;
++
++        while (retryCount < MAX_RETRIES) {
++            try {
++                HttpPost httpPost = new HttpPost(nerServiceUrl);
++                String jsonPayload = gson.toJson(new NerRequest(text, language));
++                httpPost.setEntity(new StringEntity(jsonPayload, "UTF-8"));
++                httpPost.setHeader("Content-Type", "application/json");
++
++                HttpResponse response = httpClient.execute(httpPost);
++                int statusCode = response.getStatusLine().getStatusCode();
++
++                if (statusCode == 200) {
++                    String responseBody = EntityUtils.toString(response.getEntity());
++                    return parseNerResponse(responseBody);
++                } else {
++                    getLogger().warn("NER service returned status code: " + statusCode);
++                }
++
++            } catch (java.net.SocketTimeoutException e) {
++                getLogger().warn("NER service timeout on attempt " + (retryCount + 1) + "/" + MAX_RETRIES);
++            } catch (java.io.IOException e) {
++                getLogger().warn("NER service IO error on attempt " + (retryCount + 1) + "/" + MAX_RETRIES + ": " + e.getMessage());
++            } catch (Exception e) {
++                getLogger().error("Unexpected error calling NER service", e);
++                return null;
++            }
++
++            retryCount++;
++            if (retryCount < MAX_RETRIES) {
++                try {
++                    Thread.sleep(1000 * retryCount); // Exponential backoff
++                } catch (InterruptedException ie) {
++                    Thread.currentThread().interrupt();
++                    return null;
++                }
++            }
++        }
++
++        return null;
++    }
+ }
+
+# =============================================================================
+# PATCH 9: Fix XSS vulnerability in MetadataController.js
+# =============================================================================
+# File: app/assets/javascripts/components/metadata/MetadataController.js
+# Issue: Potential XSS via innerHTML (MEDIUM SEVERITY)
+
+--- a/app/assets/javascripts/components/metadata/MetadataController.js
++++ b/app/assets/javascripts/components/metadata/MetadataController.js
+@@ -726,7 +726,11 @@ define(['angular', 'app'], function (angular, app) {
+             for(var i=0;i<menu.length;i++){
+                 var li = document.createElement("li");
+                 li.setAttribute("value",menu[i].title);
+-                li.innerHTML = li.innerHTML + menu[i].title;
++
++                // Use textContent instead of innerHTML to prevent XSS
++                li.textContent = menu[i].title;
++                // Alternative: use Angular's sanitization
++                // li.innerHTML = $sanitize(menu[i].title);
++
+                 var ul = document.getElementById('Metadata_' + md.key);
+                 ul.appendChild(li);
+             }
+
+# =============================================================================
+# PATCH 10: Environment variable configuration template
+# =============================================================================
+# File: .env.example (NEW FILE)
+# Issue: Need example environment configuration
+
+--- /dev/null
++++ b/.env.example
+@@ -0,0 +1,25 @@
++# NEW/S/LEAK Environment Configuration
++# Copy this file to .env and customize the values
++# IMPORTANT: Never commit .env to version control!
++
++# Application Security
++APPLICATION_SECRET=generate-with-sbt-playGenerateSecret
++NEWSLEAK_LOGIN=your-username-here
++NEWSLEAK_PASSWORD=your-strong-password-here
++
++# Database Configuration
++DB_HOST=localhost
++DB_PORT=5432
++DB_NAME=newsleak
++DB_USER=newsreader
++DB_PASSWORD=your-db-password-here
++
++# Elasticsearch Configuration
++ES_CLUSTER=elasticsearch
++ES_HOST=localhost
++ES_PORT=9300
++
++# NER Service
++NER_SERVICE_URL=http://localhost:5001
++
++# HTTPS Configuration (set to true in production)
++HTTPS_ENABLED=false
+
+# =============================================================================
+# PATCH 11: Update .gitignore
+# =============================================================================
+# File: .gitignore
+# Issue: Ensure sensitive files are not committed
+
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,3 +1,8 @@
++# Environment variables
++.env
++*.env
++
++# Sensitive configuration
+ logs
+ project/project
+ project/target
+
+# =============================================================================
+# PATCH 12: Database connection with environment variables
+# =============================================================================
+# File: conf/application.conf
+# Issue: Database credentials hardcoded
+
+--- a/conf/application.conf
++++ b/conf/application.conf
+@@ -48,12 +48,17 @@ authorization.password=${?NEWSLEAK_PASSWORD}
+ # Database configuration
+ # ~~~~~
+ # You can declare as many datasources as you want.
++
++# Use environment variables for sensitive data
++db.default.host=${?DB_HOST}
++db.default.port=${?DB_PORT}
++db.default.name=${?DB_NAME}
++
+ db.newsleak.driver=org.postgresql.Driver
+-db.newsleak.url="jdbc:postgresql://localhost:15432/newsleak"
+-db.newsleak.username="newsreader"
+-db.newsleak.password="newsreader"
++db.newsleak.url="jdbc:postgresql://"${?DB_HOST}":"${?DB_PORT}"/"${?DB_NAME}
++db.newsleak.username=${?DB_USER}
++db.newsleak.password=${?DB_PASSWORD}
+
+ db.newsleak.poolInitialSize=5
+ db.newsleak.poolMaxSize=20
+@@ -65,9 +70,9 @@ db.newsleak2.driver=org.postgresql.Driver
+
+-db.newsleak2.url="jdbc:postgresql://localhost:15432/newsleak2"
+-db.newsleak2.username="newsreader"
+-db.newsleak2.password="newsreader"
++db.newsleak2.url="jdbc:postgresql://"${?DB_HOST}":"${?DB_PORT}"/newsleak2"
++db.newsleak2.username=${?DB_USER}
++db.newsleak2.password=${?DB_PASSWORD}
+
+ db.newsleak2.poolInitialSize=5
+
+# =============================================================================
+# DEPLOYMENT INSTRUCTIONS
+# =============================================================================
+#
+# To apply these patches:
+#
+# 1. Review each patch carefully
+# 2. Apply patches manually or use: patch -p1 < SECURITY_PATCHES.patch
+# 3. Create .env file from .env.example and set all variables
+# 4. Generate new application secret: sbt playGenerateSecret
+# 5. Update all passwords to strong, random values
+# 6. Test in development environment first
+# 7. Enable HTTPS in production (play.filters.https.enabled = true)
+# 8. Configure reverse proxy (nginx) with SSL certificate
+# 9. Test authentication and authorization
+# 10. Run security scan (OWASP ZAP or similar)
+#
+# IMPORTANT SECURITY NOTES:
+# - Never commit .env file to version control
+# - Use strong, randomly generated passwords
+# - Enable HTTPS in production
+# - Regularly update dependencies
+# - Monitor logs for suspicious activity
+# - Implement additional security measures as needed
+#
+# For detailed documentation, see:
+# - SECURITY_AND_BUGS.md
+# - TECHNICAL_DOCUMENTATION.md
+# - ARCHITECTURE.md
+#
+# =============================================================================
